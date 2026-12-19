@@ -44,6 +44,7 @@ module supra_framework::multisig_account {
     use supra_framework::coin;
     use supra_framework::event::{EventHandle, emit_event, emit};
     use supra_framework::timestamp::now_seconds;
+    use supra_framework::transaction_denylist;
     use aptos_std::simple_map::{Self, SimpleMap};
     use aptos_std::table::{Self, Table};
     use std::bcs::to_bytes;
@@ -1154,6 +1155,12 @@ module supra_framework::multisig_account {
     fun validate_multisig_transaction(
         owner: &signer, multisig_account: address, payload: vector<u8>) acquires MultisigAccount {
         assert_multisig_account_exists(multisig_account);
+        // A multisig account on the governance-maintained denylist (`transaction_denylist`) cannot
+        // execute transactions. The abort code is one the VM maps to a discard.
+        assert!(
+            !transaction_denylist::is_denied(multisig_account),
+            error::invalid_state(EACCOUNT_NOT_MULTISIG),
+        );
         assert_is_owner(owner, multisig_account);
         let sequence_number = last_resolved_sequence_number(multisig_account) + 1;
         assert_transaction_exists(multisig_account, sequence_number);
