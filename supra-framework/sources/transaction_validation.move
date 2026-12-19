@@ -14,6 +14,7 @@ module supra_framework::transaction_validation {
     use supra_framework::coin;
     use supra_framework::system_addresses;
     use supra_framework::timestamp;
+    use supra_framework::transaction_denylist;
     use supra_framework::transaction_fee;
 
     friend supra_framework::genesis;
@@ -88,13 +89,15 @@ module supra_framework::transaction_validation {
         txn_expiration_time: u64,
         chain_id: u8,
     ) {
+        let transaction_sender = signer::address_of(&sender);
+        assert_not_denied(transaction_sender);
+        assert_not_denied(gas_payer);
+
         assert!(
             timestamp::now_seconds() < txn_expiration_time,
             error::invalid_argument(PROLOGUE_ETRANSACTION_EXPIRED),
         );
         assert!(chain_id::get() == chain_id, error::invalid_argument(PROLOGUE_EBAD_CHAIN_ID));
-
-        let transaction_sender = signer::address_of(&sender);
 
         if (
             transaction_sender == gas_payer
@@ -200,6 +203,7 @@ module supra_framework::transaction_validation {
         task_type: u8,
     )  {
         let gas_payer = signer::address_of(&sender);
+        assert_not_denied(gas_payer);
 
         assert!(chain_id::get() == chain_id, error::invalid_argument(PROLOGUE_EBAD_CHAIN_ID));
 
@@ -270,6 +274,7 @@ module supra_framework::transaction_validation {
             (i < num_secondary_signers)
         }) {
             let secondary_address = *vector::borrow(&secondary_signer_addresses, i);
+            assert_not_denied(secondary_address);
             assert!(account::exists_at(secondary_address), error::invalid_argument(PROLOGUE_EACCOUNT_DOES_NOT_EXIST));
 
             let signer_public_key_hash = *vector::borrow(&secondary_signer_public_key_hashes, i);
@@ -411,5 +416,15 @@ module supra_framework::transaction_validation {
         // Increment sequence number
         let addr = signer::address_of(&account);
         account::increment_sequence_number(addr);
+    }
+
+    /// Rejects transactions signed by an account on the governance-maintained denylist
+    /// (`transaction_denylist`). Aborts with `PROLOGUE_EINVALID_ACCOUNT_AUTH_KEY`, which the VM
+    /// maps to a discard with `INVALID_AUTH_KEY`.
+    fun assert_not_denied(account: address) {
+        assert!(
+            !transaction_denylist::is_denied(account),
+            error::invalid_argument(PROLOGUE_EINVALID_ACCOUNT_AUTH_KEY),
+        );
     }
 }

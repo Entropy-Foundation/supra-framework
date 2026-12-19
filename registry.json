@@ -3,7 +3,7 @@
   "chain_id": 8,
   "genesis_hash": "0x694529f0d14cb58423b5dc9126ccb7fdc417a5ae19e9d4b997020862681ba70a",
   "retired_genesis_hashes": [],
-  "registry_sha256": "2fb1866c01f834494cce20796f5d86f1663ef9b841a17f1c041e43f84e838f26",
+  "registry_sha256": "0444aa5a4e5bb3f1ba44bd39ea210c71a5477406f54fb19dcb7232932d75ecff",
   "packages": [
     {
       "name": "MoveStdlib",
@@ -22,8 +22,8 @@
     },
     {
       "name": "SupraFramework",
-      "upgrade_number": "19",
-      "source_digest": "5344E7A7A811D143F81475099794DF36B0D106E315A75C0FF70E72DB3D4FF88E"
+      "upgrade_number": "20",
+      "source_digest": "D13AA2744F0A8328E57D6E34F0C3653B318239F61B536E7FFF2DFD1A26BB36FC"
     }
   ]
 }

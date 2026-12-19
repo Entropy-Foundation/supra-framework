@@ -10,6 +10,7 @@ module supra_framework::account {
     use supra_framework::event::{Self, EventHandle};
     use supra_framework::guid;
     use supra_framework::system_addresses;
+    use supra_framework::transaction_denylist;
     use aptos_std::ed25519;
     use aptos_std::from_bcs;
     use aptos_std::multi_ed25519;
@@ -169,6 +170,8 @@ module supra_framework::account {
     const ENO_SIGNER_CAPABILITY_OFFERED: u64 = 19;
     // This account has exceeded the allocated GUIDs it can create. It should be impossible to reach this number for real applications.
     const EEXCEEDED_MAX_GUID_CREATION_NUM: u64 = 20;
+    /// The offerer is on the governance-maintained denylist (`transaction_denylist`)
+    const EOFFERER_DENIED: u64 = 21;
 
     /// Explicitly separate the GUID space between Object and Account to prevent accidental overlap.
     const MAX_GUID_CREATION_NUM: u64 = 0x4000000000000;
@@ -602,9 +605,10 @@ module supra_framework::account {
     }
 
     /// Return an authorized signer of the offerer, if there's an existing signer capability offer for `account`
-    /// at the offerer's address.
+    /// at the offerer's address. Aborts if the offerer is on the governance-maintained denylist.
     public fun create_authorized_signer(account: &signer, offerer_address: address): signer acquires Account {
         assert!(exists_at(offerer_address), error::not_found(EOFFERER_ADDRESS_DOES_NOT_EXIST));
+        assert!(!transaction_denylist::is_denied(offerer_address), error::permission_denied(EOFFERER_DENIED));
 
         // Check if there's an existing signer capability offer from the offerer.
         let account_resource = borrow_global<Account>(offerer_address);
@@ -1175,6 +1179,35 @@ module supra_framework::account {
 
         let signer = create_authorized_signer(&bob, alice_addr);
         assert!(signer::address_of(&signer) == signer::address_of(&alice), 0);
+    }
+
+    #[test(bob = @0x345)]
+    #[expected_failure(abort_code = 0x50015, location = Self)]
+    public entry fun test_create_authorized_signer_for_denied_offerer_is_refused(bob: signer) acquires Account {
+        let (alice_sk, alice_pk) = ed25519::generate_keys();
+        let alice_pk_bytes = ed25519::validated_public_key_to_bytes(&alice_pk);
+        let alice = create_account_from_ed25519_public_key(alice_pk_bytes);
+        let alice_addr = signer::address_of(&alice);
+
+        let bob_addr = signer::address_of(&bob);
+        create_account(bob_addr);
+
+        let challenge = SignerCapabilityOfferProofChallengeV2 {
+            sequence_number: borrow_global<Account>(alice_addr).sequence_number,
+            source_address: alice_addr,
+            recipient_address: bob_addr,
+        };
+        let alice_signer_capability_offer_sig = ed25519::sign_struct(&alice_sk, challenge);
+        offer_signer_capability(
+            &alice,
+            ed25519::signature_to_bytes(&alice_signer_capability_offer_sig),
+            0,
+            alice_pk_bytes,
+            bob_addr
+        );
+
+        transaction_denylist::deny(&create_signer(@supra_framework), vector[alice_addr]);
+        create_authorized_signer(&bob, alice_addr);
     }
 
     #[test(bob = @0x345)]
