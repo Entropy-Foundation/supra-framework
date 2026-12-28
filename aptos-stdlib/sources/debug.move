@@ -2,13 +2,13 @@
 module aptos_std::debug {
     use std::string::String;
 
+    /// Has no effect.
     public fun print<T>(x: &T) {
-        native_print(format(x));
+        let _ = x;
     }
 
-    public fun print_stack_trace() {
-        native_print(native_stack_trace());
-    }
+    /// Has no effect.
+    public fun print_stack_trace() {}
 
     inline fun format<T>(x: &T): String {
         aptos_std::string_utils::debug_string(x)

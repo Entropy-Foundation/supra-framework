@@ -142,6 +142,9 @@ module supra_framework::automation_registry {
     /// A user task's priority is its task index, which the registry assigns: a user task
     /// registration whose `aux_data` carries a priority is refused.
     const EUSER_TASK_PRIORITY_NOT_SUPPORTED: u64 = 54;
+    /// `SUPRA_DISTINCT_SESSION_IDS` is disabled, so automated task runs would not have session ids of
+    /// their own.
+    const EDISTINCT_SESSION_IDS_DISABLED: u64 = 55;
 
     /// The length of the transaction hash.
     const TXN_HASH_LENGTH: u64 = 32;
@@ -1803,6 +1806,14 @@ module supra_framework::automation_registry {
 
     // Private Native VM referenced api
 
+    /// Asserts that the features every task registration requires are enabled: native automation,
+    /// and the feature under which the VM gives each automated task run session ids of its own.
+    /// See Entropy-Foundation/smr-moonshot#5651.
+    fun assert_registration_features_enabled() {
+        assert!(features::supra_native_automation_enabled(), EDISABLED_AUTOMATION_FEATURE);
+        assert!(features::supra_distinct_session_ids_enabled(), EDISTINCT_SESSION_IDS_DISABLED);
+    }
+
     /// Registers a new automation task entry.
     fun register(
         owner_signer: &signer,
@@ -1814,8 +1825,7 @@ module supra_framework::automation_registry {
         tx_hash: vector<u8>,
         aux_data: vector<vector<u8>>
     ) acquires AutomationRegistryV2, AutomationCycleDetails, ActiveAutomationRegistryConfigV2, AutomationRefundBookkeeping {
-        // Guarding registration if feature is not enabled.
-        assert!(features::supra_native_automation_enabled(), EDISABLED_AUTOMATION_FEATURE);
+        assert_registration_features_enabled();
         // Refuses a user task whose aux data carries a priority: its priority is its task index,
         // assigned below.
         check_and_validate_aux_data(&aux_data, UST);
@@ -1918,8 +1928,7 @@ module supra_framework::automation_registry {
         tx_hash: vector<u8>,
         aux_data: vector<vector<u8>>
     ) acquires AutomationRegistryV2, AutomationCycleDetails, ActiveAutomationRegistryConfigV2 {
-        // Guarding registration if feature is not enabled.
-        assert!(features::supra_native_automation_enabled(), EDISABLED_AUTOMATION_FEATURE);
+        assert_registration_features_enabled();
         let has_no_priority = check_and_validate_aux_data(&aux_data, GST);
 
         let automation_registry_config = borrow_global<ActiveAutomationRegistryConfigV2>(@supra_framework);

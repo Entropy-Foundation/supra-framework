@@ -31,6 +31,9 @@ module std::features {
     const EAPI_DISABLED: u64 = 2;
     /// Deployed to production, and disabling is deprecated.
     const EFEATURE_CANNOT_BE_DISABLED: u64 = 3;
+    /// The requested change would leave `SUPRA_NATIVE_AUTOMATION` enabled while
+    /// `SUPRA_DISTINCT_SESSION_IDS` is disabled.
+    const EAUTOMATION_REQUIRES_DISTINCT_SESSION_IDS: u64 = 5;
 
     // --------------------------------------------------------------------------------------------
     // Code Publishing
@@ -850,6 +853,23 @@ module std::features {
         is_enabled(SUPRA_TRANSACTIONS_INCLUSION_PROOFS)
     }
 
+    /// Whether every session of each run of an automated task and of each user transaction has a
+    /// session id that no session of another transaction has. `SUPRA_NATIVE_AUTOMATION` requires
+    /// it: a governance feature change that would leave `SUPRA_NATIVE_AUTOMATION` enabled without
+    /// it aborts. Must only be enabled once every node that executes blocks runs a binary that
+    /// carries it.
+    ///
+    /// Lifetime: permanent
+    const SUPRA_DISTINCT_SESSION_IDS: u64 = 106;
+
+    public fun get_supra_distinct_session_ids_feature(): u64 {
+        SUPRA_DISTINCT_SESSION_IDS
+    }
+
+    public fun supra_distinct_session_ids_enabled(): bool acquires Features {
+        is_enabled(SUPRA_DISTINCT_SESSION_IDS)
+    }
+
     // ============================================================================================
     // Feature Flag Implementation
 
@@ -927,8 +947,10 @@ module std::features {
                 vector[]
             };
 
-        // Apply the diff and save it to the buffer.
+        // Apply the diff, check the feature set that the next epoch would start with, and save it
+        // to the buffer.
         apply_diff(&mut new_feature_vec, enable, disable);
+        assert_feature_dependencies(&new_feature_vec);
         move_to(framework, PendingFeatures { features: new_feature_vec });
     }
 
@@ -990,6 +1012,25 @@ module std::features {
         );
     }
 
+    /// Aborts unless every feature enabled in `features` has its prerequisite features enabled
+    /// too. `SUPRA_NATIVE_AUTOMATION` requires `SUPRA_DISTINCT_SESSION_IDS`, which gives each
+    /// automated task run session ids of its own.
+    ///
+    /// The prerequisites are checked when governance requests a change, where an abort rejects only
+    /// the transaction that requested it. `on_new_epoch` does not check them: it installs a
+    /// buffered set that was checked when it was written, and it runs during reconfiguration, where
+    /// it must not abort. `change_feature_flags_internal`, which only genesis and tests use, does
+    /// not check them either.
+    ///
+    /// See Entropy-Foundation/smr-moonshot#5651.
+    fun assert_feature_dependencies(features: &vector<u8>) {
+        assert!(
+            !contains(features, SUPRA_NATIVE_AUTOMATION)
+                || contains(features, SUPRA_DISTINCT_SESSION_IDS),
+            error::invalid_argument(EAUTOMATION_REQUIRES_DISTINCT_SESSION_IDS)
+        );
+    }
+
     fun ensure_framework_signer(account: &signer) {
         let addr = signer::address_of(account);
         assert!(addr == @std, error::permission_denied(EFRAMEWORK_SIGNER_NEEDED));
@@ -1039,5 +1080,64 @@ module std::features {
         assert!(!is_enabled(9), 2);
         assert!(is_enabled(17), 3);
         assert!(is_enabled(23), 4);
+    }
+
+    #[test_only]
+    /// Disables native automation and its prerequisite.
+    fun disable_automation_features_for_testing(fx: &signer) acquires Features {
+        change_feature_flags_for_testing(
+            fx,
+            vector[],
+            vector[SUPRA_NATIVE_AUTOMATION, SUPRA_DISTINCT_SESSION_IDS]
+        );
+    }
+
+    #[test(fx = @std)]
+    #[expected_failure(abort_code = 0x10005, location = Self)]
+    fun test_enabling_automation_without_distinct_session_ids_is_rejected(fx: signer) acquires Features, PendingFeatures {
+        disable_automation_features_for_testing(&fx);
+        change_feature_flags_for_next_epoch(&fx, vector[SUPRA_NATIVE_AUTOMATION], vector[]);
+    }
+
+    #[test(fx = @std)]
+    fun test_enabling_automation_with_distinct_session_ids_succeeds(fx: signer) acquires Features, PendingFeatures {
+        disable_automation_features_for_testing(&fx);
+        change_feature_flags_for_next_epoch(
+            &fx, vector[SUPRA_NATIVE_AUTOMATION, SUPRA_DISTINCT_SESSION_IDS], vector[]
+        );
+        on_new_epoch(&fx);
+        assert!(supra_native_automation_enabled(), 1);
+        assert!(supra_distinct_session_ids_enabled(), 2);
+    }
+
+    #[test(fx = @std)]
+    fun test_enabling_automation_while_distinct_session_ids_pending_succeeds(fx: signer) acquires Features, PendingFeatures {
+        // The check applies to the buffered set, which is what the next epoch starts with.
+        disable_automation_features_for_testing(&fx);
+        change_feature_flags_for_next_epoch(&fx, vector[SUPRA_DISTINCT_SESSION_IDS], vector[]);
+        change_feature_flags_for_next_epoch(&fx, vector[SUPRA_NATIVE_AUTOMATION], vector[]);
+        on_new_epoch(&fx);
+        assert!(supra_native_automation_enabled(), 1);
+        assert!(supra_distinct_session_ids_enabled(), 2);
+    }
+
+    #[test(fx = @std)]
+    #[expected_failure(abort_code = 0x10005, location = Self)]
+    fun test_disabling_distinct_session_ids_while_automation_enabled_is_rejected(fx: signer) acquires Features, PendingFeatures {
+        disable_automation_features_for_testing(&fx);
+        change_feature_flags_for_testing(
+            &fx, vector[SUPRA_NATIVE_AUTOMATION, SUPRA_DISTINCT_SESSION_IDS], vector[]
+        );
+        change_feature_flags_for_next_epoch(&fx, vector[], vector[SUPRA_DISTINCT_SESSION_IDS]);
+    }
+
+    #[test(fx = @std)]
+    fun test_disabling_automation_without_distinct_session_ids_succeeds(fx: signer) acquires Features, PendingFeatures {
+        // Automation can be turned off from any feature set.
+        disable_automation_features_for_testing(&fx);
+        change_feature_flags_for_testing(&fx, vector[SUPRA_NATIVE_AUTOMATION], vector[]);
+        change_feature_flags_for_next_epoch(&fx, vector[], vector[SUPRA_NATIVE_AUTOMATION]);
+        on_new_epoch(&fx);
+        assert!(!supra_native_automation_enabled(), 1);
     }
 }

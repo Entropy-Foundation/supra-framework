@@ -1707,6 +1707,21 @@ module supra_framework::multisig_account {
         assert!(owners(multisig_account) == vector[owner_addr], 0);
     }
 
+    #[test(owner = @0x123)]
+    #[expected_failure(abort_code = 0x8000f, location = supra_framework::account)]
+    public entry fun test_create_multisig_account_at_existing_multisig_account_is_rejected(owner: &signer)
+    acquires MultisigAccount {
+        setup();
+        let owner_addr = address_of(owner);
+        create_account(owner_addr);
+        let multisig_account = get_next_multisig_account_address(owner_addr);
+        create(owner, 1, vector[], vector[], MINIMAL_TIMEOUT_DURATION);
+        account::revoke_any_signer_capability(&create_signer(multisig_account));
+
+        assert!(get_next_multisig_account_address(owner_addr) == multisig_account, 0);
+        let (_, _) = create_multisig_account(owner);
+    }
+
     #[test(owner_1 = @0x123, owner_2 = @0x124, owner_3 = @0x125)]
     public entry fun test_create_with_as_many_sigs_required_as_num_owners(
         owner_1: &signer, owner_2: &signer, owner_3: &signer) acquires MultisigAccount {

@@ -1580,6 +1580,10 @@ module supra_framework::stake {
     /// Unlock from active delegation, it's moved to pending_inactive if locked_until_secs < current_time or
     /// directly inactive if it's not from an active validator.
     public fun increase_lockup_with_cap(owner_cap: &OwnerCapability) acquires StakePool {
+        // `locked_until_secs` decides whether `pending_inactive` stake counts as voting power
+        // for the next epoch (`next_epoch_base_voting_power`), so it is frozen during a
+        // reconfiguration with the other inputs of the next validator set.
+        assert_reconfig_not_in_progress();
         let pool_address = owner_cap.pool_address;
         assert_stake_pool_exists(pool_address);
         let config = staking_config::get();
@@ -2068,7 +2072,7 @@ module supra_framework::stake {
     /// `block_prologue` advances `ValidatorPerformance` and the `ValidatorFees` table on
     /// every block with no reconfiguration guard, so those were the only inputs that could
     /// move between a preview taken at DKG start and the commit at the epoch boundary; stake
-    /// movements, joins, leaves and key rotations are all frozen for the whole
+    /// movements, lockup extensions, joins, leaves and key rotations are all frozen for the whole
     /// reconfiguration. With rewards and fees out of the computation entirely (they are paid
     /// into the pools at the boundary and count from the next epoch), the returned set -
     /// membership, ordering, validator indices AND voting powers - is identical across the
@@ -3976,6 +3980,21 @@ module supra_framework::stake {
         end_epoch();
         assert!(get_validator_state(validator_address) == VALIDATOR_STATUS_ACTIVE, 8);
         assert!(get_remaining_lockup_secs(validator_address) == LOCKUP_CYCLE_SECONDS, 9);
+    }
+
+    #[test(supra_framework = @supra_framework, validator = @0x123)]
+    #[expected_failure(abort_code = 0x30014, location = Self)]
+    public entry fun test_increase_lockup_is_refused_during_a_reconfiguration(
+        supra_framework: &signer, validator: &signer
+    ) acquires AllowedValidators, OwnerCapability, StakePool, SupraCoinCapabilities, ValidatorConfig, ValidatorFees, ValidatorPerformance, ValidatorSet, PreviousValidatorSet {
+        initialize_for_test(supra_framework);
+        let (_sk, pk) = generate_identity();
+        initialize_test_validator(&pk, validator, 100, true, true);
+
+        // The lockup has expired, so the same call outside a reconfiguration extends it.
+        timestamp::fast_forward_seconds(LOCKUP_CYCLE_SECONDS);
+        reconfiguration_state::on_reconfig_start();
+        increase_lockup(validator);
     }
 
     #[test(supra_framework = @supra_framework, validator = @0x123)]
