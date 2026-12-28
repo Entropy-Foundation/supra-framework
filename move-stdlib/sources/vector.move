@@ -1,5 +1,10 @@
 /// A variable-sized container that can hold any type. Indexing is 0-based, and
-/// vectors are growable. This module has many native functions.
+/// vectors are growable.
+///
+/// The compiler replaces a call to `empty`, `length`, `borrow`, `push_back`, `borrow_mut`, `pop_back`,
+/// `destroy_empty` or `swap` with a bytecode instruction, inside the function of that name too. The body
+/// of each is therefore that one instruction, and not a recursive call.
+///
 /// Verification of modules that use this one uses model functions that are implemented
 /// directly in Boogie. The specification language has built-in functions operations such
 /// as `singleton_vector`. There are some helper functions defined here for specifications in other
@@ -24,42 +29,50 @@ module std::vector {
     /// The range in `slice` is invalid.
     const EINVALID_SLICE_RANGE: u64 = 0x20004;
 
-    #[bytecode_instruction]
     /// Create an empty vector.
-    native public fun empty<Element>(): vector<Element>;
+    public fun empty<Element>(): vector<Element> {
+        empty()
+    }
 
-    #[bytecode_instruction]
     /// Return the length of the vector.
-    native public fun length<Element>(v: &vector<Element>): u64;
+    public fun length<Element>(v: &vector<Element>): u64 {
+        length(v)
+    }
 
-    #[bytecode_instruction]
     /// Acquire an immutable reference to the `i`th element of the vector `v`.
     /// Aborts if `i` is out of bounds.
-    native public fun borrow<Element>(v: &vector<Element>, i: u64): &Element;
+    public fun borrow<Element>(v: &vector<Element>, i: u64): &Element {
+        borrow(v, i)
+    }
 
-    #[bytecode_instruction]
     /// Add element `e` to the end of the vector `v`.
-    native public fun push_back<Element>(v: &mut vector<Element>, e: Element);
+    public fun push_back<Element>(v: &mut vector<Element>, e: Element) {
+        push_back(v, e)
+    }
 
-    #[bytecode_instruction]
     /// Return a mutable reference to the `i`th element in the vector `v`.
     /// Aborts if `i` is out of bounds.
-    native public fun borrow_mut<Element>(v: &mut vector<Element>, i: u64): &mut Element;
+    public fun borrow_mut<Element>(v: &mut vector<Element>, i: u64): &mut Element {
+        borrow_mut(v, i)
+    }
 
-    #[bytecode_instruction]
     /// Pop an element from the end of vector `v`.
     /// Aborts if `v` is empty.
-    native public fun pop_back<Element>(v: &mut vector<Element>): Element;
+    public fun pop_back<Element>(v: &mut vector<Element>): Element {
+        pop_back(v)
+    }
 
-    #[bytecode_instruction]
     /// Destroy the vector `v`.
     /// Aborts if `v` is not empty.
-    native public fun destroy_empty<Element>(v: vector<Element>);
+    public fun destroy_empty<Element>(v: vector<Element>) {
+        destroy_empty(v)
+    }
 
-    #[bytecode_instruction]
     /// Swaps the elements at the `i`th and `j`th indices in the vector `v`.
     /// Aborts if `i` or `j` is out of bounds.
-    native public fun swap<Element>(v: &mut vector<Element>, i: u64, j: u64);
+    public fun swap<Element>(v: &mut vector<Element>, i: u64, j: u64) {
+        swap(v, i, j)
+    }
 
     /// Return an vector of size one containing element `e`.
     public fun singleton<Element>(e: Element): vector<Element> {

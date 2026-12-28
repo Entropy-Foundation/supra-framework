@@ -3,17 +3,17 @@
   "chain_id": 6,
   "genesis_hash": "0xeeedd3d4dca0feb05550909db747827a447888e3232b0d48a12fb5f52b8a8ffc",
   "retired_genesis_hashes": [],
-  "registry_sha256": "e8c2b32635e1b22cf55d8275f1f12653e3baac7a1deaf364181c4b93cc021bbf",
+  "registry_sha256": "b2a5655f4c8ec16959f337007880d32dbc5e10b0aef614e26f9134c5af3f9bd1",
   "packages": [
     {
       "name": "MoveStdlib",
-      "upgrade_number": "6",
-      "source_digest": "1917572B04C6957886C5E591443E42C7E44585913323F47C53A3AAF132005837"
+      "upgrade_number": "7",
+      "source_digest": "ABB5CA0043CAD0B312EAD2FB8E2D0FABDB7BB08D31446F0819269D4247A21ED5"
     },
     {
       "name": "AptosStdlib",
-      "upgrade_number": "6",
-      "source_digest": "4942F5B092125E528A479A3A291C6E1F974A97784983A71F4A62C34F8A20B492"
+      "upgrade_number": "7",
+      "source_digest": "460F34D59BCCB27D9D92238501E5C9C4A089A6C446F3A18D7A1E9A7AC675F41A"
     },
     {
       "name": "SupraStdlib",
@@ -22,8 +22,8 @@
     },
     {
       "name": "SupraFramework",
-      "upgrade_number": "18",
-      "source_digest": "D13AA2744F0A8328E57D6E34F0C3653B318239F61B536E7FFF2DFD1A26BB36FC"
+      "upgrade_number": "19",
+      "source_digest": "EDC453571D2EE073839D04277294F7211DC8B3D185D76FA7FBD1BD5D1F1BEE57"
     }
   ]
 }

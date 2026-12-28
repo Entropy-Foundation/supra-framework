@@ -158,10 +158,8 @@ module supra_framework::account {
     const EINVALID_ORIGINATING_ADDRESS: u64 = 13;
     /// The signer capability offer doesn't exist at the given address
     const ENO_SUCH_SIGNER_CAPABILITY: u64 = 14;
-    /// An attempt to create a resource account on a claimed account
+    /// An attempt to create a resource account at an address that already holds an account
     const ERESOURCE_ACCCOUNT_EXISTS: u64 = 15;
-    /// An attempt to create a resource account on an account that has a committed transaction
-    const EACCOUNT_ALREADY_USED: u64 = 16;
     /// Offerer address doesn't exist
     const EOFFERER_ADDRESS_DOES_NOT_EXIST: u64 = 17;
     /// The specified rotation capablity offer does not exist at the specified offerer address
@@ -718,29 +716,15 @@ module supra_framework::account {
 
     /// A resource account is used to manage resources independent of an account managed by a user.
     /// In Supra a resource account is created based upon the sha3 256 of the source's address and additional seed data.
-    /// A resource account can only be created once, this is designated by setting the
-    /// `Account::signer_capability_offer::for` to the address of the resource account. While an entity may call
-    /// `create_account` to attempt to claim an account ahead of the creation of a resource account, if found Supra will
-    /// transition ownership of the account over to the resource account. This is done by validating that the account has
-    /// yet to execute any transactions and that the `Account::signer_capability_offer::for` is none. The probability of a
-    /// collision where someone has legitimately produced a private key that maps to a resource account address is less
-    /// than `(1/2)^(256)`.
+    /// A resource account is created only at an address that holds no `Account`. If one exists there, whether a
+    /// resource account or an account created by `create_account` or by a transfer to the address, this aborts with
+    /// `ERESOURCE_ACCCOUNT_EXISTS`, so each resource address yields at most one `SignerCapability`. The new account's
+    /// `Account::signer_capability_offer::for` is set to its own address. The probability of a collision where someone
+    /// has legitimately produced a private key that maps to a resource account address is less than `(1/2)^(256)`.
     public fun create_resource_account(source: &signer, seed: vector<u8>): (signer, SignerCapability) acquires Account {
         let resource_addr = create_resource_address(&signer::address_of(source), seed);
-        let resource = if (exists_at(resource_addr)) {
-            let account = borrow_global<Account>(resource_addr);
-            assert!(
-                option::is_none(&account.signer_capability_offer.for),
-                error::already_exists(ERESOURCE_ACCCOUNT_EXISTS),
-            );
-            assert!(
-                account.sequence_number == 0,
-                error::invalid_state(EACCOUNT_ALREADY_USED),
-            );
-            create_signer(resource_addr)
-        } else {
-            create_account_unchecked(resource_addr)
-        };
+        assert!(!exists_at(resource_addr), error::already_exists(ERESOURCE_ACCCOUNT_EXISTS));
+        let resource = create_account_unchecked(resource_addr);
 
         // By default, only the SignerCapability should have control over the resource account and not the auth key.
         // If the source account wants direct control via auth key, they would need to explicitly rotate the auth key
@@ -972,9 +956,19 @@ module supra_framework::account {
     }
 
     #[test(user = @0x1)]
+    #[expected_failure(abort_code = 0x8000f, location = Self)]
     public entry fun test_resource_account_and_create_account(user: signer) acquires Account {
         let resource_addr = create_resource_address(&@0x1, x"01");
         create_account_unchecked(resource_addr);
+
+        create_resource_account(&user, x"01");
+    }
+
+    #[test(user = @0x1)]
+    #[expected_failure(abort_code = 0x8000f, location = Self)]
+    public entry fun test_create_resource_account_at_existing_resource_account_is_rejected(user: signer) acquires Account {
+        let (resource, _) = create_resource_account(&user, x"01");
+        revoke_any_signer_capability(&resource);
 
         create_resource_account(&user, x"01");
     }
