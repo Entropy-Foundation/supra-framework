@@ -1,5 +1,5 @@
-# Regenerates each network branch from the network's on-chain package registry,
-# commits the branch when the tree has changed, and tags each registry state.
+# Regenerates each network branch from the network's on-chain package registries,
+# commits the branch when the tree has changed, and tags each state of the registries.
 name: sync
 
 on:
@@ -68,7 +68,7 @@ jobs:
           tag=$(python3 -I tool/sync/generate.py --network "$NETWORK" --out tree \
             --previous previous.json --message-file message.txt) || rc=$?
           if [ "$rc" -eq 3 ]; then
-            echo "::warning::The $NETWORK registry changed between two reads; skipping this run."
+            echo "::warning::A $NETWORK registry changed between two reads; skipping this run."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           elif [ "$rc" -ne 0 ]; then
@@ -122,7 +122,9 @@ jobs:
               -v "$PWD/framework:/work/tree" -v "$PWD/sample:/work/sample" -e HOME=/tmp \
               --entrypoint /supra/supra "$image" "$@" --skip-fetch-latest-git-deps
           }
-          supra move tool compile --package-dir /work/tree/supra-framework
+          for package in supra-framework aptos-token aptos-token-objects; do
+            supra move tool compile --package-dir "/work/tree/$package"
+          done
           supra move tool compile --package-dir /work/sample
           supra move tool test --package-dir /work/sample
 
@@ -137,8 +139,8 @@ jobs:
           if [ "$CHANGED" = "true" ]; then
             git -C tree commit -q -F ../message.txt
           fi
-          # A tag names a registry state. A later commit generated from the same
-          # registry can differ in the generated files, and leaves the tag in place.
+          # A tag names a state of the registries. A later commit generated from the same
+          # state can differ in the generated files, and leaves the tag in place.
           rc=0; git -C tree ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null || rc=$?
           case "$rc" in
             0)
@@ -149,7 +151,7 @@ jobs:
               fi
               current=$(python3 -I tool/sync/generate.py --registry-sha256 tree/registry.json)
               if [ "$tagged" != "$current" ]; then
-                echo "::error::Tag $TAG names registry $tagged, but this tree was generated from registry $current."
+                echo "::error::Tag $TAG names registries with SHA-256 $tagged, but this tree was generated from $current."
                 exit 1
               fi
               echo "push_tag=false" >> "$GITHUB_OUTPUT"
