@@ -5,27 +5,43 @@
   "retired_genesis_hashes": [
     "0x4c57a68fbe996694b32aadb15386651c0411f59c91bc310140197711c2b2345d"
   ],
-  "registry_sha256": "ff158a8ed29c2f6771b467b0e59ccc9391c54606c17c4e009fd57e8f344789ee",
+  "registry_sha256": "a9dad39ca7ae1d236624207931570d51527701d3551d36e69163c936bf6206bc",
   "packages": [
     {
       "name": "MoveStdlib",
+      "address": "0x1",
       "upgrade_number": "0",
       "source_digest": "95B1CD0FA1D933CB580E73139FE1A10861E326B9195AD566B64D27355E72271E"
     },
     {
       "name": "AptosStdlib",
+      "address": "0x1",
       "upgrade_number": "0",
       "source_digest": "16F28C164BC5EA4CBADCD533D863E2884A8086343BDE0EA860388CB7A2E1237E"
     },
     {
       "name": "SupraStdlib",
+      "address": "0x1",
       "upgrade_number": "0",
       "source_digest": "853B0130CC9EF1438363F696053AB94A4FAE26F728021F6A1F2EF118DDA61AE3"
     },
     {
       "name": "SupraFramework",
+      "address": "0x1",
       "upgrade_number": "0",
       "source_digest": "B9961F5065E5D1386F236F9A09E640A30020EAB396300AB83B1EED14CA69E14C"
+    },
+    {
+      "name": "AptosToken",
+      "address": "0x3",
+      "upgrade_number": "0",
+      "source_digest": "8C48E8714C6F46FF246A122E0B71058806AB0C46F003DEBCD7E2EF9487A0C647"
+    },
+    {
+      "name": "AptosTokenObjects",
+      "address": "0x4",
+      "upgrade_number": "0",
+      "source_digest": "9A2D0BE8C643E0B79172A1AFFEB2CD37159C5F0A771369CA219328045282A692"
     }
   ]
 }
