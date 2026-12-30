@@ -7,3 +7,5 @@ sample = "0xCAFE"
 
 [dependencies]
 SupraFramework = { local = "../tree/supra-framework" }
+AptosToken = { local = "../tree/aptos-token" }
+AptosTokenObjects = { local = "../tree/aptos-token-objects" }

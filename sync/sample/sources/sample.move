@@ -1,5 +1,5 @@
 /// A package that depends on the generated framework, compiled and tested by the
-/// sync workflow before it pushes a network branch. It calls into each of the four
+/// sync workflow before it pushes a network branch. It calls into each of the six
 /// packages, so compiling it builds the modules it reaches in each of them.
 module sample::sample {
     use std::hash;
@@ -19,6 +19,9 @@ module sample::sample {
     use supra_framework::primary_fungible_store;
     use supra_framework::supra_coin::SupraCoin;
     use supra_framework::timestamp;
+    use aptos_token::token as legacy_token;
+    use aptos_token_objects::collection;
+    use aptos_token_objects::token;
 
     struct Counter has key {
         value: u64,
@@ -60,6 +63,23 @@ module sample::sample {
         object::address_from_constructor_ref(&object::create_named_object(creator, seed))
     }
 
+    /// Creates a collection and a token in it with the token object standard at 0x4, and returns
+    /// the token's address.
+    public fun create_token_object(creator: &signer, collection: String, name: String): address {
+        collection::create_unlimited_collection(creator, string::utf8(b""), collection, option::none(), string::utf8(b""));
+        let token = token::create_named_token(
+            creator, collection, string::utf8(b""), name, option::none(), string::utf8(b"")
+        );
+        object::address_from_constructor_ref(&token)
+    }
+
+    /// Creates a collection with the legacy token standard at 0x3.
+    public fun create_legacy_collection(creator: &signer, collection: String) {
+        legacy_token::create_collection_script(
+            creator, collection, string::utf8(b""), string::utf8(b""), 0, vector[false, false, false]
+        );
+    }
+
     public fun describe(values: vector<u64>): (String, vector<u8>, u64) {
         let map = simple_map::new<u64, u64>();
         let largest = 0;
@@ -91,5 +111,16 @@ module sample::sample {
         assert!(largest == 9, 1);
         assert!(vector::length(&digest) == 32, 2);
         assert!(account::exists_at(@0xCAFE), 3);
+    }
+
+    #[test(creator = @0xCAFE)]
+    fun creates_tokens(creator: signer) {
+        account::create_account_for_test(@0xCAFE);
+        let (collection, name) = (string::utf8(b"collection"), string::utf8(b"name"));
+        let token = create_token_object(&creator, collection, name);
+        assert!(token == token::create_token_address(&@0xCAFE, &collection, &name), 0);
+        assert!(object::is_object(token), 1);
+        create_legacy_collection(&creator, collection);
+        assert!(legacy_token::check_collection_exists(@0xCAFE, collection), 2);
     }
 }

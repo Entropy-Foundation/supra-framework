@@ -122,36 +122,53 @@ def packages(**overrides):
             "SupraFramework",
             {"stake": STAKE_SOURCE, "genesis": "module supra_framework::genesis {}\n"},
         ),
+        "AptosToken": package("AptosToken", {"token": "module aptos_token::token {}\n"}),
+        "AptosTokenObjects": package("AptosTokenObjects", {"token": "module aptos_token_objects::token {}\n"}),
     }
     result.update(overrides)
     return list(result.values())
 
 
+def registries(pkgs=None):
+    """Returns {address: registry BCS}. A package the generator does not know is placed at 0x1."""
+    placed = {address: [] for address, _ in generate.REGISTRIES}
+    for p in packages() if pkgs is None else pkgs:
+        placed[generate.PACKAGE_ADDRESSES.get(p["name"], "0x1")].append(encode_package(p))
+    return {address: bcs_vector(encoded) for address, encoded in placed.items()}
+
+
 def registry(pkgs=None):
-    return bcs_vector([encode_package(p) for p in (packages() if pkgs is None else pkgs)])
+    return b"".join(registries(pkgs).values())
 
 
 class BcsTest(unittest.TestCase):
     def test_round_trip(self):
         pkgs = packages()
-        parsed = generate.parse_registry(registry(pkgs))
+        parsed = generate.parse_registries(registry(pkgs))
         for p in pkgs:
             self.assertEqual(parsed[p["name"]], p)
+
+    def test_registries_are_read_in_address_order(self):
+        by_address = registries()
+        self.assertEqual(list(by_address), ["0x1", "0x3", "0x4"])
+        with self.assertRaises(generate.RegistryError) as raised:
+            generate.parse_registries(by_address["0x1"] + by_address["0x4"] + by_address["0x3"])
+        self.assertIn("the registry at 0x3 holds ['AptosTokenObjects'], expected ['AptosToken']", str(raised.exception))
 
     def test_long_lengths(self):
         source = "module std::vector {}\n" + "// padding\n" * 2000
         pkgs = packages(MoveStdlib=package("MoveStdlib", {"vector": source}))
-        parsed = generate.parse_registry(registry(pkgs))
+        parsed = generate.parse_registries(registry(pkgs))
         self.assertEqual(gzip.decompress(parsed["MoveStdlib"]["modules"][0]["source"]).decode(), source)
 
     def test_rejects_truncated_registry(self):
         with self.assertRaises(generate.RegistryError) as raised:
-            generate.parse_registry(registry()[:-1])
+            generate.parse_registries(registry()[:-1])
         self.assertIn("ends at byte", str(raised.exception))
 
     def test_rejects_trailing_bytes(self):
         with self.assertRaises(generate.RegistryError) as raised:
-            generate.parse_registry(registry() + b"\x00")
+            generate.parse_registries(registry() + b"\x00")
         self.assertIn("bytes after the packages", str(raised.exception))
 
     def test_rejects_invalid_option_flag(self):
@@ -160,7 +177,7 @@ class BcsTest(unittest.TestCase):
         # The last byte is the final package's `extension` option flag.
         data[-1] = 2
         with self.assertRaises(generate.RegistryError) as raised:
-            generate.parse_registry(bytes(data))
+            generate.parse_registries(bytes(data))
         self.assertIn("option flag of 2", str(raised.exception))
 
 
@@ -234,6 +251,10 @@ class GenerateTest(unittest.TestCase):
                 "supra-framework/sources/stake_tests.move",
                 "supra-framework/sources/combined_tests.move",
                 "supra-framework/sources/after_string.move",
+                "aptos-token/Move.toml",
+                "aptos-token/sources/token.move",
+                "aptos-token-objects/Move.toml",
+                "aptos-token-objects/sources/token.move",
             },
         )
 
@@ -266,6 +287,7 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual([p["name"] for p in record["packages"]], [name for name, _ in generate.PACKAGES])
         self.assertEqual(record["packages"][3]["upgrade_number"], "1")
         self.assertEqual(record["packages"][3]["source_digest"], digest("SupraFramework"))
+        self.assertEqual([p["address"] for p in record["packages"]], ["0x1", "0x1", "0x1", "0x1", "0x3", "0x4"])
 
     def test_output_is_deterministic(self):
         first = generate_tag("mainnet", registry(), 8, GENESIS, [], self.out)
@@ -274,8 +296,9 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual({path: self.read(path) for path in self.files()}, snapshot)
 
-    def test_tag_is_the_hash_of_the_registry_bcs(self):
-        data = registry()
+    def test_tag_is_the_hash_of_the_concatenated_registries(self):
+        by_address = registries()
+        data = by_address["0x1"] + by_address["0x3"] + by_address["0x4"]
         tag = generate_tag("devnet", data, 50, GENESIS, [], self.out)
         self.assertEqual(tag, "devnet-" + hashlib.sha256(data).hexdigest()[:12])
 
@@ -289,6 +312,14 @@ class GenerateTest(unittest.TestCase):
             )
         )
         self.assertNotEqual(generate_tag("mainnet", registry(redeployed), 8, GENESIS, [], self.out), before)
+
+    def test_tag_changes_when_only_a_token_package_changes(self):
+        before = generate_tag("mainnet", registry(), 8, GENESIS, [], self.out)
+        for name in ("AptosToken", "AptosTokenObjects"):
+            with self.subTest(package=name):
+                source = f"module {name}::token {{}}\n"
+                redeployed = packages(**{name: package(name, {"token": source}, upgrade_number=2)})
+                self.assertNotEqual(generate_tag("mainnet", registry(redeployed), 8, GENESIS, [], self.out), before)
 
     def test_removes_stale_files_and_keeps_git(self):
         os.makedirs(os.path.join(self.out, ".git"))
@@ -313,8 +344,20 @@ class GenerateTest(unittest.TestCase):
         self.assert_rejected(registry([p for p in packages() if p["name"] != "SupraStdlib"]), "expected")
 
     def test_rejects_extra_package(self):
-        extra = packages() + [package("AptosToken", {"token": "module aptos_token::token {}\n"})]
-        self.assert_rejected(registry(extra), "expected")
+        extra = packages() + [package("Other", {"other": "module std::other {}\n"})]
+        self.assert_rejected(registry(extra), "the registry at 0x1 holds")
+
+    def test_rejects_missing_token_package(self):
+        for name, address in (("AptosToken", "0x3"), ("AptosTokenObjects", "0x4")):
+            with self.subTest(package=name):
+                pkgs = [p for p in packages() if p["name"] != name]
+                self.assert_rejected(registry(pkgs), f"the registry at {address} holds [], expected ['{name}']")
+
+    def test_rejects_package_at_another_address(self):
+        by_address = registries()
+        token = package("AptosToken", {"token": "module aptos_token::token {}\n"})
+        by_address["0x1"] = bcs_vector([encode_package(p) for p in packages()[:4] + [token]])
+        self.assert_rejected(b"".join(by_address.values()), "the registry at 0x1 holds")
 
     def test_rejects_duplicate_package(self):
         pkgs = packages()
@@ -352,9 +395,10 @@ class GenerateTest(unittest.TestCase):
         data = registry()
         tag = generate_tag("mainnet", data, 8, GENESIS, [], self.out)
         message = generate.commit_message("mainnet", tag, "new", None, json.loads(self.read("registry.json")))
-        self.assertTrue(message.startswith(f"Mainnet framework as deployed at 0x1 ({tag})\n\n"))
-        self.assertIn(f"Registry SHA-256: {hashlib.sha256(data).hexdigest()}", message)
-        self.assertIn(f"SupraFramework: upgrade 1, source digest {digest('SupraFramework')}", message)
+        self.assertTrue(message.startswith(f"Mainnet framework as deployed at 0x1, 0x3 and 0x4 ({tag})\n\n"))
+        self.assertIn(f"SHA-256 of the registries: {hashlib.sha256(data).hexdigest()}", message)
+        self.assertIn(f"SupraFramework at 0x1: upgrade 1, source digest {digest('SupraFramework')}", message)
+        self.assertIn(f"AptosTokenObjects at 0x4: upgrade 1, source digest {digest('AptosTokenObjects')}", message)
 
     def test_main_with_registry_file(self):
         path = os.path.join(self.tmp.name, "registry.bcs")
@@ -378,7 +422,7 @@ def committee_body(genesis_hash=GENESIS, chain_id=8, epoch=0, version="V1"):
     return json.dumps({version: {"authorization": {"certificate": {"data": data}}, "committee": {}}}).encode()
 
 
-def record(genesis_hash=GENESIS, upgrades=(1, 1, 1, 1), registry_sha256="0" * 64, retired=()):
+def record(genesis_hash=GENESIS, upgrades=(1, 1, 1, 1, 1, 1), registry_sha256="0" * 64, retired=()):
     return {
         "network": "devnet",
         "chain_id": 50,
@@ -386,7 +430,12 @@ def record(genesis_hash=GENESIS, upgrades=(1, 1, 1, 1), registry_sha256="0" * 64
         "retired_genesis_hashes": list(retired),
         "registry_sha256": registry_sha256,
         "packages": [
-            {"name": name, "upgrade_number": str(upgrade), "source_digest": digest(name)}
+            {
+                "name": name,
+                "address": generate.PACKAGE_ADDRESSES[name],
+                "upgrade_number": str(upgrade),
+                "source_digest": digest(name),
+            }
             for (name, _), upgrade in zip(generate.PACKAGES, upgrades)
         ],
     }
@@ -406,6 +455,18 @@ class CrossPackageStubTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out:
             generate.generate("mainnet", registry(packages(SupraStdlib=stdlib)), 8, GENESIS, [], out)
             self.assertFalse(os.path.exists(os.path.join(out, "supra-stdlib", "sources", "genesis.move")))
+
+
+    def test_a_module_at_another_address_does_not_replace_a_stub(self):
+        # `token` is on chain at 0x3, and is named as a friend at 0x4 where it is not.
+        objects = package(
+            "AptosTokenObjects",
+            {"royalty": "module aptos_token_objects::royalty {\n    #[test_only]\n    friend aptos_token_objects::token;\n}\n"},
+        )
+        with tempfile.TemporaryDirectory() as out:
+            generate.generate("mainnet", registry(packages(AptosTokenObjects=objects)), 8, GENESIS, [], out)
+            with open(os.path.join(out, "aptos-token-objects", "sources", "token.move")) as file:
+                self.assertIn("#[test_only]\nmodule 0x4::token {}\n", file.read())
 
 
 class DuplicateStubTest(unittest.TestCase):
@@ -496,67 +557,73 @@ class GenesisHashTest(unittest.TestCase):
         self.assert_rejected(json.dumps(bad_epoch).encode(), "unexpected shape")
 
 
+def registry_url(address, network="mainnet"):
+    return generate.NETWORKS[network][0] + generate.REGISTRY_PATH.format(address=address)
+
+
 class ReadNetworkTest(unittest.TestCase):
-    def fake(self, registries, genesis_hashes=(GENESIS, GENESIS), headers=None):
+    def fake(self, reads, genesis_hashes=(GENESIS, GENESIS), headers=None):
+        """Serves each {address: registry BCS} of `reads` once, in order."""
         calls, sleeps = [], []
-        registries, genesis_hashes = list(registries), list(genesis_hashes)
+        genesis_hashes = list(genesis_hashes)
+        served = {registry_url(address): [read[address] for read in reads] for address, _ in generate.REGISTRIES}
 
         def fetch(url, accept):
             calls.append(url)
             if url.endswith(generate.GENESIS_COMMITTEE_PATH):
                 return committee_body(genesis_hashes.pop(0)), {}
-            return registries.pop(0), headers if headers is not None else {"x-supra-chain-id": "8"}
+            return served[url].pop(0), headers if headers is not None else {"x-supra-chain-id": "8"}
 
         return fetch, sleeps.append, calls, sleeps
 
     def test_new_branch_reads_the_registry_and_genesis_hash_twice(self):
-        data = registry()
-        fetch, sleep, calls, sleeps = self.fake([data, data])
+        fetch, sleep, calls, sleeps = self.fake([registries(), registries()])
         result = generate.read_network("mainnet", None, fetch, sleep)
-        self.assertEqual(result[:3], (data, 8, GENESIS))
+        self.assertEqual(result[:3], (registry(), 8, GENESIS))
         self.assertEqual(result[4], "new")
         self.assertEqual(sleeps, [generate.STABLE_READ_DELAY_SECONDS])
-        self.assertEqual(sum(url.endswith(generate.REGISTRY_PATH) for url in calls), 2)
+        for address in ("0x1", "0x3", "0x4"):
+            self.assertEqual(calls.count(registry_url(address)), 2)
         self.assertEqual(sum(url.endswith(generate.GENESIS_COMMITTEE_PATH) for url in calls), 2)
 
     def test_unchanged_registry_is_read_once(self):
-        data = registry()
-        fetch, sleep, calls, sleeps = self.fake([data])
-        previous = record(registry_sha256=hashlib.sha256(data).hexdigest())
+        fetch, sleep, calls, sleeps = self.fake([registries()])
+        previous = record(registry_sha256=hashlib.sha256(registry()).hexdigest())
         self.assertEqual(generate.read_network("mainnet", previous, fetch, sleep)[4], "continue")
         self.assertEqual(sleeps, [])
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 4)
 
     def test_registry_that_changes_between_reads_is_unstable(self):
-        changed = packages(MoveStdlib=package("MoveStdlib", {"vector": "module std::vector {}\n"}, upgrade_number=2))
-        fetch, sleep, _, _ = self.fake([registry(), registry(changed)])
-        with self.assertRaises(generate.UnstableRegistry) as raised:
-            generate.read_network("mainnet", record(), fetch, sleep)
-        self.assertIn("registry changed", str(raised.exception))
+        for name, module in (("MoveStdlib", "vector"), ("AptosToken", "token"), ("AptosTokenObjects", "token")):
+            with self.subTest(package=name):
+                changed = packages(**{name: package(name, {module: f"module a::{module} {{}}\n"}, upgrade_number=2)})
+                fetch, sleep, _, _ = self.fake([registries(), registries(changed)])
+                with self.assertRaises(generate.UnstableRegistry) as raised:
+                    generate.read_network("mainnet", record(), fetch, sleep)
+                self.assertIn("registry changed", str(raised.exception))
 
     def test_genesis_hash_that_changes_between_reads_is_unstable(self):
-        data = registry()
-        fetch, sleep, _, _ = self.fake([data, data], genesis_hashes=(GENESIS, "0x" + "cd" * 32))
+        fetch, sleep, _, _ = self.fake([registries(), registries()], genesis_hashes=(GENESIS, "0x" + "cd" * 32))
         with self.assertRaises(generate.UnstableRegistry) as raised:
             generate.read_network("mainnet", record(), fetch, sleep)
         self.assertIn("genesis hash changed", str(raised.exception))
 
     def test_older_registry_fails_before_the_second_read(self):
-        fetch, sleep, calls, sleeps = self.fake([registry()])
+        fetch, sleep, calls, sleeps = self.fake([registries()])
         with self.assertRaises(generate.RegistryError) as raised:
-            generate.read_network("mainnet", record(upgrades=(1, 1, 1, 9)), fetch, sleep)
+            generate.read_network("mainnet", record(upgrades=(1, 1, 1, 9, 1, 1)), fetch, sleep)
         self.assertIn("older than the branch head", str(raised.exception))
         self.assertEqual(sleeps, [])
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 4)
 
     def test_rejects_missing_chain_id_header(self):
-        fetch, sleep, _, _ = self.fake([registry()], headers={})
+        fetch, sleep, _, _ = self.fake([registries()], headers={})
         with self.assertRaises(generate.RegistryError) as raised:
             generate.read_network("mainnet", None, fetch, sleep)
         self.assertIn("x-supra-chain-id", str(raised.exception))
 
     def test_rejects_wrong_chain_id_header(self):
-        fetch, sleep, _, _ = self.fake([registry()], headers={"x-supra-chain-id": "6"})
+        fetch, sleep, _, _ = self.fake([registries()], headers={"x-supra-chain-id": "6"})
         with self.assertRaises(generate.RegistryError) as raised:
             generate.read_network("mainnet", None, fetch, sleep)
         self.assertIn("chain ID is 6, expected 8", str(raised.exception))
@@ -564,26 +631,36 @@ class ReadNetworkTest(unittest.TestCase):
 
 class CheckHistoryTest(unittest.TestCase):
     def test_new_branch(self):
-        self.assertEqual(generate.check_history("mainnet", None, GENESIS, upgrades(1, 1, 1, 1)), "new")
+        self.assertEqual(generate.check_history("mainnet", None, GENESIS, upgrades(1, 1, 1, 1, 1, 1)), "new")
 
     def test_continues_when_unchanged_or_newer(self):
-        for numbers in [(1, 1, 1, 1), (1, 1, 1, 2), (2, 1, 1, 1)]:
+        for numbers in [(1, 1, 1, 1, 1, 1), (1, 1, 1, 2, 1, 1), (2, 1, 1, 1, 1, 1), (1, 1, 1, 1, 1, 2)]:
             self.assertEqual(generate.check_history("mainnet", record(), GENESIS, upgrades(*numbers)), "continue")
 
     def test_rejects_an_older_registry(self):
         with self.assertRaises(generate.RegistryError) as raised:
-            generate.check_history("devnet", record(upgrades=(1, 1, 1, 5)), GENESIS, upgrades(1, 1, 1, 4))
+            generate.check_history("devnet", record(upgrades=(1, 1, 1, 5, 1, 1)), GENESIS, upgrades(1, 1, 1, 4, 1, 1))
         self.assertIn("older than the branch head", str(raised.exception))
 
     def test_rejects_any_lower_upgrade_number(self):
         with self.assertRaises(generate.RegistryError) as raised:
-            generate.check_history("mainnet", record(), GENESIS, upgrades(2, 0, 1, 1))
+            generate.check_history("mainnet", record(), GENESIS, upgrades(2, 0, 1, 1, 1, 1))
         self.assertIn("AptosStdlib 1 -> 0", str(raised.exception))
+
+    def test_rejects_a_lower_token_package_upgrade_number(self):
+        with self.assertRaises(generate.RegistryError) as raised:
+            generate.check_history("mainnet", record(), GENESIS, upgrades(1, 1, 1, 1, 1, 0))
+        self.assertIn("AptosTokenObjects 1 -> 0", str(raised.exception))
+
+    def test_continues_from_a_branch_without_the_token_packages(self):
+        previous = record()
+        previous["packages"] = previous["packages"][:4]
+        self.assertEqual(generate.check_history("mainnet", previous, GENESIS, upgrades(1, 1, 1, 1, 0, 0)), "continue")
 
     def test_rejects_a_reset_to_a_retired_genesis(self):
         old = "0x" + "cd" * 32
         with self.assertRaises(generate.RegistryError) as raised:
-            generate.check_history("devnet", record(retired=[old]), old, upgrades(0, 0, 0, 0))
+            generate.check_history("devnet", record(retired=[old]), old, upgrades(0, 0, 0, 0, 0, 0))
         self.assertIn("already left", str(raised.exception))
 
     def test_retired_genesis_hashes(self):
@@ -595,13 +672,13 @@ class CheckHistoryTest(unittest.TestCase):
         )
 
     def test_reset_on_a_resettable_network(self):
-        older = upgrades(0, 0, 0, 0)
-        self.assertEqual(generate.check_history("devnet", record(upgrades=(3, 3, 3, 3)), "0x" + "cd" * 32, older), "reset")
+        older = upgrades(0, 0, 0, 0, 0, 0)
+        self.assertEqual(generate.check_history("devnet", record(upgrades=(3, 3, 3, 3, 1, 1)), "0x" + "cd" * 32, older), "reset")
 
     def test_rejects_a_genesis_change_elsewhere(self):
         for network in ("mainnet", "testnet"):
             with self.assertRaises(generate.RegistryError) as raised:
-                generate.check_history(network, record(), "0x" + "cd" * 32, upgrades(1, 1, 1, 1))
+                generate.check_history(network, record(), "0x" + "cd" * 32, upgrades(1, 1, 1, 1, 1, 1))
             self.assertIn("genesis hash changed", str(raised.exception))
 
 
@@ -660,7 +737,7 @@ class MainTest(unittest.TestCase):
             with open(path, "wb") as file:
                 file.write(registry())
             with open(previous, "w") as file:
-                json.dump(dict(record(upgrades=(1, 1, 1, 9)), network="mainnet", chain_id=8), file)
+                json.dump(dict(record(upgrades=(1, 1, 1, 9, 1, 1)), network="mainnet", chain_id=8), file)
             os.makedirs(out)
             with open(os.path.join(out, "kept"), "w") as file:
                 file.write("kept\n")
@@ -678,7 +755,7 @@ class MainTest(unittest.TestCase):
             with open(path, "wb") as file:
                 file.write(registry())
             with open(previous, "w") as file:
-                json.dump(record(genesis_hash="0x" + "cd" * 32, upgrades=(5, 5, 5, 5)), file)
+                json.dump(record(genesis_hash="0x" + "cd" * 32, upgrades=(5, 5, 5, 5, 1, 1)), file)
             status, _, stderr = self.run_main("--network", "devnet", "--out", out, "--previous", previous,
                                               "--registry", path, "--chain-id", "50", "--genesis-hash", GENESIS,
                                               "--message-file", message)
@@ -726,7 +803,7 @@ class SharedSourceTest(unittest.TestCase):
 class ResetMarkerTest(unittest.TestCase):
     def test_marker_is_not_retired(self):
         previous = record(genesis_hash=generate.RESET_MARKER, retired=["0x" + "ef" * 32])
-        self.assertEqual(generate.check_history("devnet", previous, GENESIS, upgrades(0, 0, 0, 0)), "reset")
+        self.assertEqual(generate.check_history("devnet", previous, GENESIS, upgrades(0, 0, 0, 0, 0, 0)), "reset")
         self.assertEqual(generate.retired_genesis_hashes(previous, "reset"), ["0x" + "ef" * 32])
 
     def test_marker_commit_message(self):
@@ -740,6 +817,7 @@ class ResetMarkerTest(unittest.TestCase):
 class GenesisChangeReadTest(unittest.TestCase):
     def test_changed_genesis_hash_with_an_unchanged_registry_is_read_twice(self):
         data = registry()
+        by_url = {registry_url(address, "devnet"): encoding for address, encoding in registries().items()}
         calls, sleeps = [], []
         new_genesis = "0x" + "cd" * 32
 
@@ -747,13 +825,13 @@ class GenesisChangeReadTest(unittest.TestCase):
             calls.append(url)
             if url.endswith(generate.GENESIS_COMMITTEE_PATH):
                 return committee_body(new_genesis, chain_id=50), {}
-            return data, {"x-supra-chain-id": "50"}
+            return by_url[url], {"x-supra-chain-id": "50"}
 
         previous = record(registry_sha256=hashlib.sha256(data).hexdigest())
         result = generate.read_network("devnet", previous, fetch, sleeps.append)
         self.assertEqual(result[4], "reset")
         self.assertEqual(sleeps, [generate.STABLE_READ_DELAY_SECONDS])
-        self.assertEqual(sum(url.endswith(generate.REGISTRY_PATH) for url in calls), 2)
+        self.assertEqual([calls.count(url) for url in by_url], [2, 2, 2])
 
 
 class RegistrySha256Test(unittest.TestCase):
