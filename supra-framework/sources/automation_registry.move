@@ -26,6 +26,7 @@ module supra_framework::automation_registry {
     use supra_framework::config_buffer;
     use supra_framework::create_signer::create_signer;
     use supra_framework::event;
+    use supra_framework::gas_schedule;
     use supra_framework::supra_coin::SupraCoin;
     use supra_framework::system_addresses;
     use supra_framework::timestamp;
@@ -139,12 +140,32 @@ module supra_framework::automation_registry {
     const EINVALID_CYCLE_REFUND_FEE: u64 = 48;
     /// Task owner is not eligible to receive supra.
     const EOWNER_NOT_ELIGIBLE_TO_RECEIVE_SUPRA: u64 = 50;
+    /// The task's `gas_price_cap` is below the minimum gas unit price of the gas schedule
+    /// (`txn.min_price_per_gas_unit`).
+    const EGAS_PRICE_CAP_BELOW_MIN_PRICE: u64 = 52;
     /// A user task's priority is its task index, which the registry assigns: a user task
     /// registration whose `aux_data` carries a priority is refused.
     const EUSER_TASK_PRIORITY_NOT_SUPPORTED: u64 = 54;
     /// `SUPRA_DISTINCT_SESSION_IDS` is disabled, so automated task runs would not have session ids of
     /// their own.
     const EDISTINCT_SESSION_IDS_DISABLED: u64 = 55;
+    /// The task's payload is longer than `MAX_PAYLOAD_LENGTH`.
+    const EPAYLOAD_TOO_LONG: u64 = 57;
+    /// The task's `max_gas_amount` is below the intrinsic gas of a transaction with its payload.
+    const EMAX_GAS_AMOUNT_BELOW_INTRINSIC_GAS: u64 = 58;
+    /// A user task's `max_gas_amount` is below its share of the registry's gas cap,
+    /// `registry_max_gas_cap / task_capacity`.
+    const EMAX_GAS_AMOUNT_BELOW_REGISTRY_MINIMUM: u64 = 59;
+
+    /// The size in bytes of a task's transaction without its payload, which is the serialized entry function: the
+    /// other fields of the VM's `RawTransaction`. They are the sender (32), the sequence number (8), the variant of the
+    /// transaction payload (1), the maximum gas amount (8), the gas unit price (8), the expiration timestamp (8) and the
+    /// chain id (1).
+    const TXN_SIZE_WITHOUT_PAYLOAD: u64 = 66;
+
+    /// The maximum length of a task's payload in bytes: the maximum size of a transaction
+    /// (`txn.max_transaction_size_in_bytes`, 65,536) less `TXN_SIZE_WITHOUT_PAYLOAD`.
+    const MAX_PAYLOAD_LENGTH: u64 = 65470;
 
     /// The length of the transaction hash.
     const TXN_HASH_LENGTH: u64 = 32;
@@ -194,9 +215,12 @@ module supra_framework::automation_registry {
     const REFUND_FACTOR: u64 = 2;
 
     /// Constants defining single task processing maximum limits
-    /// Single task processing execution gas.
+    /// Single task processing execution gas. It covers every way a cycle transition processes a task,
+    /// removal and refund included. The value is measured with a payload of 65,536 bytes, so it is an
+    /// upper bound for `MAX_PAYLOAD_LENGTH`. It must be measured again when that limit rises above
+    /// 65,536 or the gas prices of table operations change.
     /// max_execution_gas is defined 920_000_000, where scaling factor is 1_000_000.
-    const TASK_EXECUTION_GAS: u64 = 4_000_000;
+    const TASK_EXECUTION_GAS: u64 = 46_000_000;
     /// Single task processing IO gas.
     const TASK_IO_GAS: u64 = 10_000_000;
     /// Max storage fee per task.
@@ -263,6 +287,7 @@ module supra_framework::automation_registry {
         /// The congestion fee increases exponentially based on this value, ensuring higher fees as the registry approaches full capacity.
         congestion_exponent: u8,
         /// Maximum number of tasks that registry can hold.
+        /// It also sets the least `max_gas_amount` of a user task: `registry_max_gas_cap / task_capacity`, rounded down.
         task_capacity: u16,
     }
 
@@ -302,6 +327,7 @@ module supra_framework::automation_registry {
         /// The congestion fee increases exponentially based on this value, ensuring higher fees as the registry approaches full capacity.
         congestion_exponent: u8,
         /// Maximum number of tasks that registry can hold.
+        /// It also sets the least `max_gas_amount` of a user task: `registry_max_gas_cap / task_capacity`, rounded down.
         task_capacity: u16,
         /// Automation cycle duration in secods
         cycle_duration_secs: u64,
@@ -487,9 +513,10 @@ module supra_framework::automation_registry {
         /// Flag indicating whether the task is active, cancelled or pending.
         state: u8,
         /// Deposit fee locked for the task equal to the automation-fee-cap for epoch specified for it.
-        /// It will be refunded fully when active task is expired or cancelled by user
-        /// and partially if a pending task is cancelled by user or an active task is cancelled by the system due to
-        /// insufficient balance to  pay the automation fee for the epoch
+        /// A task that has been active gets it back in full when it expires, is cancelled or stopped by its owner, or is
+        /// dropped at a cycle transition because its fee exceeds its cap. A pending task gets half of it back in each of
+        /// these cases. A suspension refunds it in full, whatever the state of the task. It is not refunded when a task is
+        /// dropped because its owner cannot pay the automation fee for the cycle.
         locked_fee_for_next_epoch: u64,
     }
 
@@ -963,6 +990,9 @@ module supra_framework::automation_registry {
 
     #[view]
     /// Get automation registry configuration
+    ///
+    /// The least `max_gas_amount` of a user task is `registry_max_gas_cap / task_capacity`, rounded down. Both settings
+    /// are those of the active configuration, so a buffered configuration changes the minimum when it is applied.
     public fun get_automation_registry_config(): AutomationRegistryConfig acquires ActiveAutomationRegistryConfigV2 {
         borrow_global<ActiveAutomationRegistryConfigV2>(@supra_framework).main_config
     }
@@ -995,6 +1025,11 @@ module supra_framework::automation_registry {
     /// Estimates automation fee for the next epoch for specified task occupancy for the configured epoch-interval
     /// referencing the current automation registry fee parameters, current total occupancy and registry maximum allowed
     /// occupancy for the next epoch.
+    ///
+    /// The estimate covers the tasks registered so far, and later registrations can raise the fee. A task whose
+    /// `automation_fee_cap_for_epoch` equals the estimate can therefore be dropped before its first cycle, when the fee
+    /// exceeds the cap. Its owner then gets half of the deposit back, as for a task that expires before the cycle
+    /// transition reaches it.
     public fun estimate_automation_fee(
         task_occupancy: u64
     ): u64 acquires AutomationRegistryV2, AutomationCycleDetails, ActiveAutomationRegistryConfigV2 {
@@ -1137,6 +1172,9 @@ module supra_framework::automation_registry {
     }
 
     /// Update Automation Registry Config along with cycle duration.
+    ///
+    /// `registry_max_gas_cap / task_capacity`, rounded down, is the least `max_gas_amount` of a user task from when the
+    /// configuration is applied.
     public fun update_config_v2(
         supra_framework: &signer,
         task_duration_cap_in_secs: u64,
@@ -1814,7 +1852,28 @@ module supra_framework::automation_registry {
         assert!(features::supra_distinct_session_ids_enabled(), EDISTINCT_SESSION_IDS_DISABLED);
     }
 
+    /// `register` applies the VM's minimum gas units and minimum gas unit price for a task's transaction to every user
+    /// task. See Entropy-Foundation/smr-moonshot#5911.
+    fun assert_task_gas_meets_txn_minimums(payload_length: u64, max_gas_amount: u64, gas_price_cap: u64) {
+        let (min_gas_units, min_gas_price) = gas_schedule::min_gas_units_and_price(
+            TXN_SIZE_WITHOUT_PAYLOAD + payload_length
+        );
+        assert!(max_gas_amount >= min_gas_units, EMAX_GAS_AMOUNT_BELOW_INTRINSIC_GAS);
+        assert!(gas_price_cap >= min_gas_price, EGAS_PRICE_CAP_BELOW_MIN_PRICE);
+    }
+
     /// Registers a new automation task entry.
+    ///
+    /// The deposit is `automation_fee_cap_for_epoch`. The owner of a task that is dropped before its first cycle gets half
+    /// of it back when:
+    ///   - the fee of the first cycle exceeds `automation_fee_cap_for_epoch`. A cap equal to the result of
+    ///     `estimate_automation_fee` allows this, because later registrations can raise the fee;
+    ///   - the task expires before the cycle transition reaches it.
+    ///
+    /// `max_gas_amount` must be at least an equal share of the registry's gas cap, `registry_max_gas_cap / task_capacity`,
+    /// rounded down. Both settings are those of the active configuration, so a buffered configuration changes the
+    /// minimum when it is applied.
+    /// See Entropy-Foundation/smr-moonshot#5229.
     fun register(
         owner_signer: &signer,
         payload_tx: vector<u8>,
@@ -1860,6 +1919,14 @@ module supra_framework::automation_registry {
         assert!(gas_price_cap > 0, EINVALID_GAS_PRICE);
         assert!(max_gas_amount > 0, EINVALID_MAX_GAS_AMOUNT);
         assert!(vector::length(&tx_hash) == TXN_HASH_LENGTH, EINVALID_TXN_HASH);
+        assert!(vector::length(&payload_tx) <= MAX_PAYLOAD_LENGTH, EPAYLOAD_TOO_LONG);
+        assert_task_gas_meets_txn_minimums(vector::length(&payload_tx), max_gas_amount, gas_price_cap);
+        // The capacity is not 0 here, because the registry is not full.
+        let main_config = &automation_registry_config.main_config;
+        assert!(
+            max_gas_amount >= main_config.registry_max_gas_cap / (main_config.task_capacity as u64),
+            EMAX_GAS_AMOUNT_BELOW_REGISTRY_MINIMUM
+        );
 
         let committed_gas = (automation_registry.gas_committed_for_next_epoch as u128) + (max_gas_amount as u128);
         assert!(committed_gas <= MAX_U64, EGAS_COMMITTEED_VALUE_OVERFLOW);
@@ -1959,6 +2026,7 @@ module supra_framework::automation_registry {
 
         assert!(max_gas_amount > 0, EINVALID_MAX_GAS_AMOUNT);
         assert!(vector::length(&tx_hash) == TXN_HASH_LENGTH, EINVALID_TXN_HASH);
+        assert!(vector::length(&payload_tx) <= MAX_PAYLOAD_LENGTH, EPAYLOAD_TOO_LONG);
 
         let committed_gas = (automation_registry.system_tasks_state.gas_committed_for_next_cycle as u128) + (max_gas_amount as u128);
         assert!(committed_gas <= MAX_U64, EGAS_COMMITTEED_VALUE_OVERFLOW);
@@ -2201,9 +2269,18 @@ module supra_framework::automation_registry {
         };
         mark_task_processed(transition_state, task_index);
         let task_meta = enumerable_map::get_value_mut(&mut automation_registry.main.tasks, task_index);
+        // Read before the state is updated below: the refund of a dropped task depends on it.
+        let is_pending = task_meta.state == PENDING;
         if (task_meta.state == CANCELLED || task_meta.expiry_time <= current_time) {
             if (is_of_type(task_meta, UST)) {
-                refund_deposit_and_drop(task_index, automation_registry, refund_bookkeeping, resource_signer, &mut intermediate_state.removed_tasks);
+                refund_deposit_and_drop(
+                    task_index,
+                    is_pending,
+                    automation_registry,
+                    refund_bookkeeping,
+                    resource_signer,
+                    &mut intermediate_state.removed_tasks
+                );
             } else {
                 drop_system_task(task_index, automation_registry, &mut intermediate_state.removed_tasks)
             };
@@ -2241,27 +2318,36 @@ module supra_framework::automation_registry {
             refund_bookkeeping,
             resource_signer,
             task,
+            is_pending,
             current_cycle_end_time,
             intermediate_state
         );
     }
 
     /// Refunds the deposit fee of the task and removes from registry.
+    /// With `with_penalty` the refund is the one `cancel_task` gives a pending task, the deposit divided by
+    /// `REFUND_FACTOR`, and otherwise the whole deposit. The whole deposit is unlocked either way.
     fun refund_deposit_and_drop(
         task_index: u64,
+        with_penalty: bool,
         automation_registry: &mut AutomationRegistryV2,
         refund_bookkeeping: &mut AutomationRefundBookkeeping,
         resource_signer: &signer,
         removed_tasks: &mut vector<u64> ) : AutomationTaskMetaData {
         let task = enumerable_map::remove_value(&mut automation_registry.main.tasks, task_index);
         assert!(is_of_type(&task, UST), EREGISTERED_TASK_INVALID_TYPE);
+        let refundable_deposit = if (with_penalty) {
+            task.locked_fee_for_next_epoch / REFUND_FACTOR
+        } else {
+            task.locked_fee_for_next_epoch
+        };
         safe_deposit_refund(
             refund_bookkeeping,
             resource_signer,
             automation_registry.main.registry_fee_address,
             task_index,
             task.owner,
-            task.locked_fee_for_next_epoch,
+            refundable_deposit,
             task.locked_fee_for_next_epoch);
         vector::push_back(removed_tasks, task_index);
         task
@@ -2965,11 +3051,15 @@ module supra_framework::automation_registry {
         result - one_scaled
     }
 
+    /// Charges the task its fee for the new cycle, or drops it if the fee exceeds its cap or its owner's balance.
+    /// `is_pending` tells whether the task was pending when the transition reached it, which decides the refund
+    /// of its deposit if the fee exceeds the cap.
     fun try_withdraw_task_automation_fee(
         automation_registry: &mut AutomationRegistryV2,
         refund_bookkeeping: &mut AutomationRefundBookkeeping,
         resource_signer: &signer,
         task: AutomationTaskFeeMeta,
+        is_pending: bool,
         current_cycle_end_time: u64,
         intermediate_state: &mut IntermediateStateOfCycleChange) {
         // Remove the automation task if the epoch fee cap is exceeded
@@ -2978,6 +3068,7 @@ module supra_framework::automation_registry {
         if (task.fee > task.automation_fee_cap) {
             let task_meta = refund_deposit_and_drop(
                 task.task_index,
+                is_pending,
                 automation_registry,
                 refund_bookkeeping,
                 resource_signer,
@@ -3312,6 +3403,33 @@ module supra_framework::automation_registry {
     }
 
     #[test_only]
+    /// Registers a user task, or a system task if `is_system_task`, whose payload has
+    /// `payload_length` bytes.
+    public(friend) fun register_with_payload_length(
+        user: &signer,
+        payload_length: u64,
+        is_system_task: bool,
+        max_gas_amount: u64,
+        automation_fee_cap: u64,
+        gas_price: u64,
+        expiry_time: u64,
+        parent_hash: vector<u8>,
+        aux_data: vector<vector<u8>>,
+    ) acquires AutomationRegistryV2, ActiveAutomationRegistryConfigV2, AutomationCycleDetails, AutomationRefundBookkeeping {
+        let payload = vector[];
+        let i = 0;
+        while (i < payload_length) {
+            vector::push_back(&mut payload, 0);
+            i = i + 1;
+        };
+        if (is_system_task) {
+            register_system_task(user, payload, expiry_time, max_gas_amount, parent_hash, aux_data)
+        } else {
+            register(user, payload, expiry_time, max_gas_amount, gas_price, automation_fee_cap, parent_hash, aux_data)
+        }
+    }
+
+    #[test_only]
     /// Registers a task with specified state and returns the task index
     public(friend) fun register_with_custom_input(
         user: &signer,
@@ -3480,6 +3598,16 @@ module supra_framework::automation_registry {
         task_indexes: vector<u64>
     ) acquires AutomationCycleDetails, AutomationRegistryV2, AutomationRefundBookkeeping, ActiveAutomationRegistryConfigV2 {
         process_tasks(create_signer(@vm_reserved), cycle_index, task_indexes);
+    }
+
+    #[test_only]
+    /// A `TaskDepositFeeRefund` with the given fields, for tests comparing it with an emitted one.
+    public(friend) fun task_deposit_fee_refund_for_tests(
+        task_index: u64,
+        owner: address,
+        amount: u64,
+    ): TaskDepositFeeRefund {
+        TaskDepositFeeRefund { task_index, owner, amount }
     }
 
     #[test_only]

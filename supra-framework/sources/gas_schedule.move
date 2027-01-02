@@ -3,7 +3,7 @@
 module supra_framework::gas_schedule {
     use std::bcs;
     use std::error;
-    use std::string::String;
+    use std::string::{Self, String};
     use std::vector;
     use aptos_std::aptos_hash;
     use supra_framework::chain_status;
@@ -17,6 +17,7 @@ module supra_framework::gas_schedule {
     #[test_only]
     use std::bcs::to_bytes;
 
+    friend supra_framework::automation_registry;
     friend supra_framework::genesis;
     friend supra_framework::reconfiguration_with_dkg;
 
@@ -24,6 +25,17 @@ module supra_framework::gas_schedule {
     const EINVALID_GAS_SCHEDULE: u64 = 1;
     const EINVALID_GAS_FEATURE_VERSION: u64 = 2;
     const EINVALID_GAS_SCHEDULE_HASH: u64 = 3;
+    /// The published gas schedule does not contain an entry that is read from it.
+    const EGAS_SCHEDULE_ENTRY_NOT_FOUND: u64 = 12;
+
+    /// The keys of the entries `min_gas_units_and_price` reads.
+    const TXN_MIN_TRANSACTION_GAS_UNITS_KEY: vector<u8> = b"txn.min_transaction_gas_units";
+    const TXN_LARGE_TRANSACTION_CUTOFF_KEY: vector<u8> = b"txn.large_transaction_cutoff";
+    const TXN_INTRINSIC_GAS_PER_BYTE_KEY: vector<u8> = b"txn.intrinsic_gas_per_byte";
+    const TXN_GAS_UNIT_SCALING_FACTOR_KEY: vector<u8> = b"txn.gas_unit_scaling_factor";
+    const TXN_MIN_PRICE_PER_GAS_UNIT_KEY: vector<u8> = b"txn.min_price_per_gas_unit";
+
+    const MAX_U64: u128 = 18446744073709551615;
 
     struct GasEntry has store, copy, drop {
         key: String,
@@ -144,6 +156,69 @@ module supra_framework::gas_schedule {
         }
     }
 
+    /// The least `max_gas_amount`, in gas units, and the least gas unit price the VM accepts for a transaction of
+    /// `transaction_size` bytes that is neither keyless nor sponsored, by the gas schedule in force.
+    ///
+    /// The gas units are the intrinsic gas of the transaction. The arithmetic is that of the VM, which computes in
+    /// saturating `u64` and rounds up to whole gas units: `calculate_intrinsic_gas` in `aptos-gas-schedule` and
+    /// `check_gas_for_parameters` in `aptos-vm`. A change there must be made here too.
+    ///
+    /// The entries are read in one pass that ends when all are found, because a gas schedule is not necessarily
+    /// sorted by key. Each key occurs at most once.
+    ///
+    /// Aborts with `EGAS_SCHEDULE_ENTRY_NOT_FOUND` if an entry is missing, so it must not be called from a cycle
+    /// transition of the automation registry, which must not abort.
+    public(friend) fun min_gas_units_and_price(transaction_size: u64): (u64, u64) acquires GasScheduleV2 {
+        let min_gas_key = string::utf8(TXN_MIN_TRANSACTION_GAS_UNITS_KEY);
+        let cutoff_key = string::utf8(TXN_LARGE_TRANSACTION_CUTOFF_KEY);
+        let gas_per_byte_key = string::utf8(TXN_INTRINSIC_GAS_PER_BYTE_KEY);
+        let scaling_factor_key = string::utf8(TXN_GAS_UNIT_SCALING_FACTOR_KEY);
+        let min_price_key = string::utf8(TXN_MIN_PRICE_PER_GAS_UNIT_KEY);
+        let (min_gas, cutoff, gas_per_byte, scaling_factor, min_price) = (0, 0, 0, 0, 0);
+
+        let entries = &borrow_global<GasScheduleV2>(@supra_framework).entries;
+        let entry_count = vector::length(entries);
+        let missing = 5;
+        let i = 0;
+        while (missing > 0) {
+            assert!(i < entry_count, error::invalid_state(EGAS_SCHEDULE_ENTRY_NOT_FOUND));
+            let entry = vector::borrow(entries, i);
+            let key = &entry.key;
+            if (key == &min_gas_key) {
+                min_gas = entry.val;
+                missing = missing - 1;
+            } else if (key == &cutoff_key) {
+                cutoff = entry.val;
+                missing = missing - 1;
+            } else if (key == &gas_per_byte_key) {
+                gas_per_byte = entry.val;
+                missing = missing - 1;
+            } else if (key == &scaling_factor_key) {
+                scaling_factor = entry.val;
+                missing = missing - 1;
+            } else if (key == &min_price_key) {
+                min_price = entry.val;
+                missing = missing - 1;
+            };
+            i = i + 1;
+        };
+
+        let excess = if (transaction_size > cutoff) { transaction_size - cutoff } else { 0 };
+        // The sum cannot overflow a u128. Capping it once gives the VM's result, which caps the product and the sum.
+        let intrinsic_gas = (min_gas as u128) + (gas_per_byte as u128) * (excess as u128);
+        if (intrinsic_gas > MAX_U64) {
+            intrinsic_gas = MAX_U64;
+        };
+        // The VM reads a scaling factor of 0 as 1.
+        let scaling_factor = if (scaling_factor == 0) { 1 } else { (scaling_factor as u128) };
+        // Rounded up, without the overflow of adding the divisor first.
+        let min_gas_units = intrinsic_gas / scaling_factor;
+        if (intrinsic_gas % scaling_factor != 0) {
+            min_gas_units = min_gas_units + 1;
+        };
+        ((min_gas_units as u64), min_price)
+    }
+
     public fun set_storage_gas_config(supra_framework: &signer, config: StorageGasConfig) {
         storage_gas::set_config(supra_framework, config);
         // Need to trigger reconfiguration so the VM is guaranteed to load the new gas fee starting from the next
@@ -172,5 +247,87 @@ module supra_framework::gas_schedule {
         };
         let new_bytes = to_bytes(&new_gas_schedule);
         set_for_next_epoch(&fx, new_bytes);
+    }
+
+    #[test_only]
+    /// Publishes a gas schedule with the entries `min_gas_units_and_price` reads, in an order that is not sorted and
+    /// with an entry between them that it does not read.
+    public fun set_txn_minimums_for_test(
+        supra_framework: &signer,
+        min_transaction_gas_units: u64,
+        large_transaction_cutoff: u64,
+        intrinsic_gas_per_byte: u64,
+        gas_unit_scaling_factor: u64,
+        min_price_per_gas_unit: u64,
+    ) acquires GasScheduleV2 {
+        publish_entries_for_test(supra_framework, vector[
+            GasEntry { key: string::utf8(TXN_MIN_TRANSACTION_GAS_UNITS_KEY), val: min_transaction_gas_units },
+            GasEntry { key: string::utf8(TXN_LARGE_TRANSACTION_CUTOFF_KEY), val: large_transaction_cutoff },
+            GasEntry { key: string::utf8(TXN_INTRINSIC_GAS_PER_BYTE_KEY), val: intrinsic_gas_per_byte },
+            GasEntry { key: string::utf8(b"txn.maximum_number_of_gas_units"), val: 2_000_000 },
+            GasEntry { key: string::utf8(TXN_MIN_PRICE_PER_GAS_UNIT_KEY), val: min_price_per_gas_unit },
+            GasEntry { key: string::utf8(TXN_GAS_UNIT_SCALING_FACTOR_KEY), val: gas_unit_scaling_factor },
+        ]);
+    }
+
+    #[test_only]
+    fun publish_entries_for_test(supra_framework: &signer, entries: vector<GasEntry>) acquires GasScheduleV2 {
+        let gas_schedule = GasScheduleV2 { feature_version: 26, entries };
+        if (exists<GasScheduleV2>(@supra_framework)) {
+            *borrow_global_mut<GasScheduleV2>(@supra_framework) = gas_schedule;
+        } else {
+            move_to(supra_framework, gas_schedule);
+        }
+    }
+
+    #[test_only]
+    fun assert_min_gas_units(transaction_size: u64, expected: u64) acquires GasScheduleV2 {
+        let (min_gas_units, _) = min_gas_units_and_price(transaction_size);
+        assert!(min_gas_units == expected, min_gas_units);
+    }
+
+    // With the values of the live schedules: the flat minimum up to the cutoff, a price per byte above it, and each
+    // started gas unit counted whole.
+    #[test(fx = @0x1)]
+    fun min_gas_units_and_price_follow_the_schedule(fx: signer) acquires GasScheduleV2 {
+        set_txn_minimums_for_test(&fx, 2_760_000, 600, 1_158, 1_000_000, 100_000);
+        let (min_gas_units, min_price) = min_gas_units_and_price(0);
+        assert!(min_gas_units == 3, 1);
+        assert!(min_price == 100_000, 2);
+        assert_min_gas_units(600, 3);
+        // 2,760,000 + 207 * 1,158 = 2,999,706
+        assert_min_gas_units(807, 3);
+        // 2,760,000 + 208 * 1,158 = 3,000,864
+        assert_min_gas_units(808, 4);
+        // 2,760,000 + 64,936 * 1,158 = 77,955,888
+        assert_min_gas_units(65_536, 78);
+    }
+
+    #[test(fx = @0x1)]
+    fun min_gas_units_are_exact_when_they_divide_evenly(fx: signer) acquires GasScheduleV2 {
+        set_txn_minimums_for_test(&fx, 3_000_000, 600, 1_000_000, 1_000_000, 0);
+        assert_min_gas_units(600, 3);
+        assert_min_gas_units(601, 4);
+    }
+
+    #[test(fx = @0x1)]
+    fun min_gas_units_with_extreme_entries(fx: signer) acquires GasScheduleV2 {
+        let max = (MAX_U64 as u64);
+        set_txn_minimums_for_test(&fx, max, 0, max, 1, 0);
+        assert_min_gas_units(max, max);
+        set_txn_minimums_for_test(&fx, 5, 600, 1, 0, 0);
+        assert_min_gas_units(0, 5);
+    }
+
+    #[test(fx = @0x1)]
+    #[expected_failure(abort_code = 0x3000c, location = Self)]
+    fun min_gas_units_and_price_abort_when_an_entry_is_missing(fx: signer) acquires GasScheduleV2 {
+        publish_entries_for_test(&fx, vector[
+            GasEntry { key: string::utf8(TXN_MIN_TRANSACTION_GAS_UNITS_KEY), val: 2_760_000 },
+            GasEntry { key: string::utf8(TXN_LARGE_TRANSACTION_CUTOFF_KEY), val: 600 },
+            GasEntry { key: string::utf8(TXN_INTRINSIC_GAS_PER_BYTE_KEY), val: 1_158 },
+            GasEntry { key: string::utf8(TXN_GAS_UNIT_SCALING_FACTOR_KEY), val: 1_000_000 },
+        ]);
+        min_gas_units_and_price(0);
     }
 }
