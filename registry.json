@@ -3,7 +3,7 @@
   "chain_id": 8,
   "genesis_hash": "0x694529f0d14cb58423b5dc9126ccb7fdc417a5ae19e9d4b997020862681ba70a",
   "retired_genesis_hashes": [],
-  "registry_sha256": "3683fdb39a93b45b7a3dce3959fc49b2b042b6e898fd5c6f38bc9c4e5bada373",
+  "registry_sha256": "6b55b11daeed49e9a850a8c43551a7deafaedbe81ed562cabc0a2d3c8a308988",
   "packages": [
     {
       "name": "MoveStdlib",
@@ -26,8 +26,8 @@
     {
       "name": "SupraFramework",
       "address": "0x1",
-      "upgrade_number": "21",
-      "source_digest": "EDC453571D2EE073839D04277294F7211DC8B3D185D76FA7FBD1BD5D1F1BEE57"
+      "upgrade_number": "22",
+      "source_digest": "759EDEF7D127C778EE2D751FB5393468A5AA3AD2ED7C4157598E98C25CB4E3D4"
     },
     {
       "name": "AptosToken",
